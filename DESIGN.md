@@ -405,7 +405,60 @@ doc comment for the full state machine this mirrors. In short:
   the selector object disappeared.
 - After a full, successful switch-off cleanup (`Reconciler.cleanup`), this
   controller writes `cleanup-complete` (`MarkPayloadProcessingCleanupComplete`)
-  so maas-controller may claim to absent and (re)deploy legacy IPP.
+  so maas-controller may claim to absent and (re)deploy legacy IPP. A tenant
+  switched away while the status is absent had at most a standby next to IPP:
+  the cleanup removes it and its marker, and the status stays absent.
+
+#### IPP to Praxis handover without a serving gap (RHAI-48850)
+
+The handshake above deletes IPP before Praxis starts, because both use the
+same names. To keep a tenant served through the switch, maas-controller asks
+for a **standby** first: the pre- and post-auth ExtProc under names IPP does
+not hold (`tenant.StandbyID`, for example `payload-processing--praxis-<tenant>`).
+Two more `MaasTenantConfig` annotations carry this; see maas-controller's
+`tenantreconcile.AnnotationPayloadProcessingHandover` doc comment for its side.
+
+| `payload-processing-status` | `payload-processing-handover` (maas-controller) | `praxis-standby` (this controller) | This controller |
+|---|---|---|---|
+| absent | `requested` | absent, `staging` | Applies the standby without EnvoyFilters and without ExternalModel resources; writes `ready` once both Deployments are available. |
+| `steady` | `requested` | `ready` | IPP's writers are stopped and IPP still serves. Once the standby is available, applies the tenant's EnvoyFilter over maas-controller's, in place; writes `active`. |
+| `steady` | `draining` | `active` | Serves from the standby. IPP finishes its requests under the tenant's names and maas-controller deletes it. |
+| `steady` | absent | `active` | Applies the ExtProc under the tenant's own names, moves the EnvoyFilters to it once it is available; writes `retiring`. |
+| `steady` | absent | `retiring` | Deletes the standby after the drain and removes the marker. The tenant is as if it had always run Praxis. |
+
+- The EnvoyFilters and the ExternalModel ExtProc keep the tenant's own names
+  under a standby identifier (`canonicalID`): the handover never has two
+  EnvoyFilters, and the ExternalModel ExtProc does not move twice.
+- The tenant settles on its own names because everything else, including the
+  switch back to IPP and existing tooling, expects Praxis under them. The cost
+  is a second EnvoyFilter change and a second drain.
+- Under a standby identifier every EnvoyFilter, the ExternalModel filters
+  included, names the shared ExtProc clusters with the `-standby` suffix, and
+  while the standby marker is set the tenant's own EnvoyFilter defines them
+  next to its own (`separateStandbyClusters`). Envoy resets every stream on a cluster whose
+  definition changes, so the gateway moves by its filters naming other
+  clusters, never by sending a cluster elsewhere: an open connection keeps the
+  filters and clusters it had until the gateway's listener drain ends (45 s
+  with the default OpenShift gateway proxy settings). That drain, not the
+  handover drain, bounds a response that streams across either move.
+- The drain is 2 minutes, or `maas.opendatahub.io/payload-processing-handover-drain`
+  (0s to 30m) on the `MaasTenantConfig`. Both controllers read it. A drain
+  shorter than the listener drain, `0s` included, deletes the replaced ExtProc
+  while open connections can still call it, and cuts those responses before
+  the listener drain ends.
+- A request withdrawn while the status is absent (the migration gate blocked,
+  or maas-controller fell back to deleting IPP first) deletes the standby. A
+  maas-controller without the handover never sets the request, and the
+  handshake above runs unchanged.
+- The answer `staging` and maas-controller's fallback are each written against
+  the version of the `MaasTenantConfig` their controller read. Of an answer and
+  a fallback decided at the same moment only the first lands, and the other
+  controller reads it before it tries again.
+- While a standby exists the tenant runs two ExtProc sets: IPP and the standby,
+  then the standby and the tenant's own.
+- Not covered: ExternalModels are served by IPP until the takeover and by the
+  ExternalModel ExtProc only after it, so they can see a gap; the switch back
+  to IPP still deletes Praxis first.
 
 ### Plugins ConfigMap migration gate (RHOAIENG-98846)
 
@@ -696,6 +749,18 @@ routes to report `Accepted` and `ResolvedRefs`. Authorino validates browser
 sessions by calling the proxy's `/oauth2/auth` endpoint directly and redirects
 unauthenticated portal requests to `/oauth2/start`.
 
+The portal route's `/maas-portal` PathPrefix rule also sets two request
+headers for the shared maas-ui BFF: `x-maas-tenant` to the `AITenant`'s name
+(for the default tenant, `models-as-a-service`) and `x-maas-api-url` to that
+tenant's maas-api URL (the external gateway hostname with the `/maas-api`
+prefix). The BFF reads them to determine which tenant to serve the request
+from. Gateway API `set` semantics overwrite any client-supplied value, so
+the headers cannot be spoofed through the gateway (in-cluster callers can
+still reach the BFF directly), but they remain routing hints only, not
+authorization: the service still enforces access with the user's own token.
+The redirect rule for the bare `/maas-portal` path and the
+`maas-consumer-portal-oauth2` route do not set them.
+
 In OIDC mode the proxy reads its client and cookie secrets from
 `maas-consumer-portal-auth-proxy-creds` in the same namespace. Until that Secret
 exists the controller does not apply the proxy.
@@ -721,7 +786,12 @@ API and maas-api with the user's token, as on the RHOAI dashboard Gateway),
 the service account token mount (the provider trusts the service account CA to
 reach the API server, so no `--provider-ca-file` is passed), and the session
 AuthPolicy. There, bearer tokens are checked with a Kubernetes TokenReview
-instead of JWT validation, the OIDC client binding (`iss`/`azp`) is replaced by
+whose audience is the cluster's service account issuer
+(`authentications.config.openshift.io/cluster` `spec.serviceAccountIssuer`,
+falling back to `https://kubernetes.default.svc` when unset) instead of JWT
+validation — Authorino requires an explicit audience, and with none it
+reviews the token against the protected service's host name, which no token
+carries. The OIDC client binding (`iss`/`azp`) is replaced by
 an OAuth-token check, and `x-maas-identity` carries `"source": "openshift"`
 with the username and groups. The portal is for people: a bearer token is
 accepted only when the TokenReview reports OpenShift OAuth scopes
